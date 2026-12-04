@@ -1,112 +1,137 @@
 #!/usr/bin/env python3
-"""news-image-20261203 entry: copy the pre-rendered front page to /output/entry.png.
+"""news-image-20261203 — entry point (FINAL data, locked 4 Dec 2026 08:00 WIB).
 
-The image (1024x1024 PNG, "THE WORLD IN ONE DAY - Thursday, 3 December 2026",
-40 stories, 3 heroes + 4 vignettes, timeline UTC, map + footer) is rendered
-offline by render.py in the work folder and shipped as entry.png beside this
-file. This program only copies it, with validation, so the graded run needs
-no network, no clock, no randomness and no third-party library: Python 3.13
-standard library only.
+Copies the pre-rendered front page ``entry.png`` (1024x1024, 40 stories
+from Thursday, 3 December 2026, all times UTC) to the grader output
+directory. Python 3.13 standard library only: no network, no clock,
+no randomness, no third-party library. Two runs produce byte-identical
+output.
 
-Usage (outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output):
-    mkdir -p out && MAKEFUN_OUTPUT_DIR=out python3 main.py
+Layout of the image (see README.md): blue masthead with the date,
+3 hero scenes (Tesla AGM, Huang testimony, GTC close), a UTC timeline,
+33 text briefs with region tags and UTC times, 4 picture vignettes,
+and a footer naming the date again.
 """
 
 import hashlib
 import os
-import shutil
 import struct
 import sys
+import zlib
 
-MAX_BYTES = 1_048_576          # gate: at most 1 MiB
-MAX_WIDTH = 1024               # gate: at most 1024 px wide
-MAX_HEIGHT = 1024              # gate: at most 1024 px tall
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+EXPECTED_WIDTH = 1024
+EXPECTED_HEIGHT = 1024
+MAX_BYTES = 990 * 1024  # bounty cap: entry image under 990 KiB
 
 
 def fail(message):
-    print(f"main.py: {message}", file=sys.stderr)
-    raise SystemExit(1)
+    print("main.py: error: " + message, file=sys.stderr)
+    return 1
 
 
-def picture_size(data):
-    """(width, height) from the PNG IHDR, or None when the bytes are not a PNG."""
-    if len(data) < 33 or data[:8] != PNG_SIGNATURE:
-        return None
-    if data[12:16] != b"IHDR":
-        return None
-    # Guard: the IHDR chunk's CRC must match, else the file is corrupt.
-    import zlib
-    stored_crc = struct.unpack(">I", data[29:33])[0]
-    if zlib.crc32(data[12:29]) & 0xFFFFFFFF != stored_crc:
-        return None
+def read_entry_png(path):
+    """Read and validate the pre-rendered entry image. Returns bytes."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError("entry image not found: " + path)
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if len(data) == 0:
+        raise ValueError("entry image is empty: " + path)
+    if len(data) > MAX_BYTES:
+        raise ValueError(
+            "entry image %d bytes exceeds the 990 KiB cap" % len(data)
+        )
+    if data[:8] != PNG_SIGNATURE:
+        raise ValueError("entry image is not a PNG file: " + path)
+    return data
+
+
+def check_png_dimensions(data):
+    """Validate the IHDR chunk: 13-byte payload, 1024x1024, CRC correct."""
+    if len(data) < 33:
+        raise ValueError("entry image too short for a PNG IHDR chunk")
+    length = struct.unpack(">I", data[8:12])[0]
+    chunk_type = data[12:16]
+    if chunk_type != b"IHDR" or length != 13:
+        raise ValueError("entry image has no valid IHDR chunk first")
     width, height = struct.unpack(">II", data[16:24])
-    return width, height
+    if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
+        raise ValueError(
+            "entry image is %dx%d, expected 1024x1024" % (width, height)
+        )
+    stored_crc = struct.unpack(">I", data[29:33])[0]
+    actual_crc = zlib.crc32(data[12:29]) & 0xFFFFFFFF
+    if stored_crc != actual_crc:
+        raise ValueError("entry image IHDR CRC mismatch")
+
+
+def check_png_complete(data):
+    """Guard: file must end with a valid IEND chunk, and IHDR must
+    describe a normal 8-bit RGB/RGBA image (no interlacing surprises)."""
+    if len(data) < 12 or data[-12:-8] != b"\x00\x00\x00\x00":
+        raise ValueError("entry image is truncated: no IEND chunk at end")
+    if data[-8:-4] != b"IEND":
+        raise ValueError("entry image does not end with an IEND chunk")
+    stored_crc = struct.unpack(">I", data[-4:])[0]
+    if stored_crc != (zlib.crc32(b"IEND") & 0xFFFFFFFF):
+        raise ValueError("entry image IEND CRC mismatch")
+    bit_depth = data[24]
+    color_type = data[25]
+    if bit_depth != 8 or color_type not in (2, 6):
+        raise ValueError(
+            "entry image must be 8-bit RGB/RGBA, got depth %d type %d"
+            % (bit_depth, color_type)
+        )
+
+
+def resolve_output_dir():
+    """Output directory from MAKEFUN_OUTPUT_DIR, default /output."""
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    if not out_dir:
+        raise ValueError("MAKEFUN_OUTPUT_DIR is set but empty")
+    return out_dir
 
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    source = os.path.join(here, "entry.png")
+    source_path = os.path.join(here, "entry.png")
+    try:
+        data = read_entry_png(source_path)
+        check_png_dimensions(data)
+        check_png_complete(data)
+        out_dir = resolve_output_dir()
+    except (OSError, ValueError) as exc:
+        return fail(str(exc))
 
-    # Guard 1: the source image must exist and be a regular file.
-    if not os.path.isfile(source):
-        fail(f"entry.png is missing beside main.py ({source})")
-
-    # Guard 2: the source must be non-empty.
-    size = os.path.getsize(source)
-    if size == 0:
-        fail("entry.png is empty")
-
-    # Guard 3: the source must fit the gate's byte cap.
-    if size > MAX_BYTES:
-        fail(f"entry.png is {size} bytes (max {MAX_BYTES})")
-
-    with open(source, "rb") as fh:
-        data = fh.read()
-
-    # Guard 4: the bytes must be a PNG whose IHDR we can read.
-    dims = picture_size(data)
-    if dims is None:
-        fail("entry.png is not a PNG (bad signature or IHDR)")
-    width, height = dims
-
-    # Guard 5: the picture must fit the gate's pixel caps.
-    if width > MAX_WIDTH or height > MAX_HEIGHT:
-        fail(f"entry.png is {width}x{height} (max {MAX_WIDTH}x{MAX_HEIGHT})")
-    if width < 1 or height < 1:
-        fail(f"entry.png is {width}x{height} (min 1x1)")
-
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    os.makedirs(out_dir, exist_ok=True)
-
-    # Guard: the output directory must exist and be writable before we write.
     if not os.path.isdir(out_dir):
-        fail(f"output directory is not a directory: {out_dir}")
+        try:
+            os.makedirs(out_dir)
+        except OSError as exc:
+            return fail("cannot create output dir %s: %s" % (out_dir, exc))
+    out_path = os.path.join(out_dir, "entry.png")
+    if os.path.isdir(out_path):
+        return fail("output path is a directory: " + out_path)
+    if os.path.exists(out_path) and os.path.samefile(out_path, source_path):
+        return fail("output path is the entry image itself: " + out_path)
     if not os.access(out_dir, os.W_OK):
-        fail(f"output directory is not writable: {out_dir}")
-    target = os.path.join(out_dir, "entry.png")
+        return fail("output directory is not writable: " + out_dir)
 
-    # Write the output file directly (never via a temp file) and make it
-    # world-readable: the grader runs as another user (uid 65534).
-    with open(target, "wb") as fh:
-        fh.write(data)
-    os.chmod(target, 0o644)
+    with open(out_path, "wb") as handle:
+        handle.write(data)
+    os.chmod(out_path, 0o644)
 
-    # Guard 7: the written file must have the source's exact size on disk.
-    if os.path.getsize(target) != size:
-        fail(f"output size {os.path.getsize(target)} != source size {size}")
-    with open(target, "rb") as fh:
-        written = fh.read()
+    with open(out_path, "rb") as handle:
+        written = handle.read()
+    if len(written) == 0:
+        return fail("written output is empty: " + out_path)
     if written != data:
-        fail("output differs from entry.png after writing")
-    if hashlib.sha256(written).hexdigest() != hashlib.sha256(data).hexdigest():
-        fail("output sha256 differs from entry.png after writing")
-
-    print(f"main.py: wrote {target} "
-          f"({len(written)} bytes, {width}x{height}, "
-          f"sha256 {hashlib.sha256(written).hexdigest()[:16]}...)")
+        return fail("written output differs from entry image")
+    digest = hashlib.sha256(written).hexdigest()
+    print("entry.png: %d bytes, sha256 %s" % (len(written), digest))
+    print("wrote %s (1024x1024, 40 stories, 3 December 2026)" % out_path)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
